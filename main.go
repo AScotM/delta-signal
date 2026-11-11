@@ -1,15 +1,17 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,942 +19,857 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
-
-type RawSnapshot struct {
-	Timestamp         time.Time `json:"timestamp"`
-	Host              string    `json:"host"`
-	Load1             float64   `json:"load1"`
-	Load5             float64   `json:"load5"`
-	Load15            float64   `json:"load15"`
-	MemTotalBytes     uint64    `json:"mem_total_bytes"`
-	MemAvailableBytes uint64    `json:"mem_available_bytes"`
-	SwapTotalBytes    uint64    `json:"swap_total_bytes"`
-	SwapFreeBytes     uint64    `json:"swap_free_bytes"`
-	PSwpInTotal       uint64    `json:"pswpin_total"`
-	PSwpOutTotal      uint64    `json:"pswpout_total"`
-	CPUIDleTotal      uint64    `json:"cpu_idle_total"`
-	CPUTotal          uint64    `json:"cpu_total"`
-	ReadIOsTotal      uint64    `json:"read_ios_total"`
-	WriteIOsTotal     uint64    `json:"write_ios_total"`
-	RXBytesTotal      uint64    `json:"rx_bytes_total"`
-	TXBytesTotal      uint64    `json:"tx_bytes_total"`
-}
-
-func (r RawSnapshot) Validate() error {
-	if r.Timestamp.IsZero() {
-		return errors.New("zero timestamp")
-	}
-	if r.Host == "" {
-		return errors.New("empty host")
-	}
-	if r.MemTotalBytes == 0 && r.SwapTotalBytes == 0 {
-		return errors.New("both mem and swap total are zero")
-	}
-	if r.CPUTotal == 0 {
-		return errors.New("cpu total is zero")
-	}
-	return nil
-}
-
-type DerivedSnapshot struct {
-	Timestamp       time.Time `json:"timestamp"`
-	TimestampUnix   int64     `json:"timestamp_unix"`
-	Host            string    `json:"host"`
-	ElapsedSeconds  float64   `json:"elapsed_seconds"`
-	Load1           float64   `json:"load1"`
-	Load5           float64   `json:"load5"`
-	Load15          float64   `json:"load15"`
-	MemTotalBytes   uint64    `json:"mem_total_bytes"`
-	MemAvailable    uint64    `json:"mem_available_bytes"`
-	MemUsedBytes    uint64    `json:"mem_used_bytes"`
-	MemUsedPercent  float64   `json:"mem_used_percent"`
-	SwapTotalBytes  uint64    `json:"swap_total_bytes"`
-	SwapFreeBytes   uint64    `json:"swap_free_bytes"`
-	SwapUsedBytes   uint64    `json:"swap_used_bytes"`
-	SwapUsedPercent float64   `json:"swap_used_percent"`
-	PSwpInTotal     uint64    `json:"pswpin_total"`
-	PSwpOutTotal    uint64    `json:"pswpout_total"`
-	SwapInRate      float64   `json:"swapin_rate_per_s"`
-	SwapOutRate     float64   `json:"swapout_rate_per_s"`
-	CPUUsagePercent *float64  `json:"cpu_usage_percent"`
-	ReadIOsTotal    uint64    `json:"read_ios_total"`
-	WriteIOsTotal   uint64    `json:"write_ios_total"`
-	ReadIOPS        float64   `json:"read_iops"`
-	WriteIOPS       float64   `json:"write_iops"`
-	RXBytesTotal    uint64    `json:"rx_bytes_total"`
-	TXBytesTotal    uint64    `json:"tx_bytes_total"`
-	RXRateBPS       float64   `json:"rx_rate_Bps"`
-	TXRateBPS       float64   `json:"tx_rate_Bps"`
-}
-
-func (d DerivedSnapshot) CPUUsageText() string {
-	if d.CPUUsagePercent == nil {
-		return "N/A"
-	}
-	return fmt.Sprintf("%.2f%%", *d.CPUUsagePercent)
-}
+const version = "2.0.0"
 
 type Config struct {
-	Interval float64
-	Count    int
-	Framed   bool
-	JSON     bool
-	CSVPath  string
-	WarmupMS int
+	Interval        time.Duration
+	Count           int
+	Warmup          time.Duration
+	Format          string
+	CSV             string
+	JSONFile        string
+	Cgroup          string
+	State           string
+	History         int
+	ZScore          float64
+	MinSamples      int
+	Devices         bool
+	Interfaces      bool
+	ThresholdCPU    float64
+	ThresholdMemory float64
+	ThresholdIO     float64
+	ThresholdPSI    float64
 }
 
-type CSVWriter struct {
-	mu     sync.Mutex
-	path   string
-	file   *os.File
-	writer *csv.Writer
+type CPU struct {
+	User    uint64 `json:"user"`
+	Nice    uint64 `json:"nice"`
+	System  uint64 `json:"system"`
+	Idle    uint64 `json:"idle"`
+	IOWait  uint64 `json:"iowait"`
+	IRQ     uint64 `json:"irq"`
+	SoftIRQ uint64 `json:"softirq"`
+	Steal   uint64 `json:"steal"`
 }
 
-func NewCSVWriter(path string) (*CSVWriter, error) {
+func (c CPU) Total() uint64 {
+	return c.User + c.Nice + c.System + c.Idle + c.IOWait + c.IRQ + c.SoftIRQ + c.Steal
+}
+func (c CPU) IdleAll() uint64 { return c.Idle + c.IOWait }
+
+type Disk struct {
+	Reads        uint64 `json:"reads"`
+	Writes       uint64 `json:"writes"`
+	ReadSectors  uint64 `json:"read_sectors"`
+	WriteSectors uint64 `json:"write_sectors"`
+	ReadMS       uint64 `json:"read_ms"`
+	WriteMS      uint64 `json:"write_ms"`
+	BusyMS       uint64 `json:"busy_ms"`
+	WeightedMS   uint64 `json:"weighted_ms"`
+}
+type Net struct {
+	RX        uint64 `json:"rx"`
+	TX        uint64 `json:"tx"`
+	RXPackets uint64 `json:"rx_packets"`
+	TXPackets uint64 `json:"tx_packets"`
+	RXErrors  uint64 `json:"rx_errors"`
+	TXErrors  uint64 `json:"tx_errors"`
+	RXDrops   uint64 `json:"rx_drops"`
+	TXDrops   uint64 `json:"tx_drops"`
+}
+type PSI struct {
+	Some10    float64 `json:"some_avg10"`
+	Some60    float64 `json:"some_avg60"`
+	Some300   float64 `json:"some_avg300"`
+	SomeTotal uint64  `json:"some_total_us"`
+	Full10    float64 `json:"full_avg10"`
+	Full60    float64 `json:"full_avg60"`
+	Full300   float64 `json:"full_avg300"`
+	FullTotal uint64  `json:"full_total_us"`
+	Available bool    `json:"available"`
+}
+type Cgroup struct {
+	Path          string            `json:"path"`
+	CPUUsage      uint64            `json:"cpu_usage_us"`
+	CPUThrottled  uint64            `json:"cpu_throttled_us"`
+	MemoryCurrent uint64            `json:"memory_current"`
+	MemoryMax     string            `json:"memory_max"`
+	MemoryEvents  map[string]uint64 `json:"memory_events"`
+	IORead        uint64            `json:"io_read_bytes"`
+	IOWrite       uint64            `json:"io_write_bytes"`
+	PIDs          uint64            `json:"pids_current"`
+	PSI           map[string]PSI    `json:"psi"`
+	Available     bool              `json:"available"`
+}
+type Snapshot struct {
+	Time         time.Time       `json:"time"`
+	Host         string          `json:"host"`
+	BootID       string          `json:"boot_id"`
+	CPU          CPU             `json:"cpu"`
+	Load         [3]float64      `json:"load"`
+	MemTotal     uint64          `json:"mem_total"`
+	MemAvailable uint64          `json:"mem_available"`
+	SwapTotal    uint64          `json:"swap_total"`
+	SwapFree     uint64          `json:"swap_free"`
+	SwapIn       uint64          `json:"swap_in_pages"`
+	SwapOut      uint64          `json:"swap_out_pages"`
+	Disks        map[string]Disk `json:"disks"`
+	Networks     map[string]Net  `json:"networks"`
+	Pressure     map[string]PSI  `json:"pressure"`
+	Cgroup       Cgroup          `json:"cgroup"`
+	Errors       []string        `json:"errors,omitempty"`
+}
+type DiskRate struct {
+	ReadIOPS    float64 `json:"read_iops"`
+	WriteIOPS   float64 `json:"write_iops"`
+	ReadBPS     float64 `json:"read_bytes_per_second"`
+	WriteBPS    float64 `json:"write_bytes_per_second"`
+	BusyPercent float64 `json:"busy_percent"`
+	AwaitMS     float64 `json:"await_ms"`
+}
+type NetRate struct {
+	RXBPS     float64 `json:"rx_bytes_per_second"`
+	TXBPS     float64 `json:"tx_bytes_per_second"`
+	RXPackets float64 `json:"rx_packets_per_second"`
+	TXPackets float64 `json:"tx_packets_per_second"`
+	Errors    float64 `json:"errors_per_second"`
+	Drops     float64 `json:"drops_per_second"`
+}
+type Alert struct {
+	Metric   string  `json:"metric"`
+	Severity string  `json:"severity"`
+	Value    float64 `json:"value"`
+	Reason   string  `json:"reason"`
+	ZScore   float64 `json:"z_score,omitempty"`
+}
+type Sample struct {
+	Time             time.Time           `json:"time"`
+	Host             string              `json:"host"`
+	Elapsed          float64             `json:"elapsed_seconds"`
+	Baseline         bool                `json:"baseline"`
+	CPUPercent       float64             `json:"cpu_percent"`
+	Load             [3]float64          `json:"load"`
+	MemoryPercent    float64             `json:"memory_percent"`
+	SwapPercent      float64             `json:"swap_percent"`
+	SwapInRate       float64             `json:"swap_in_pages_per_second"`
+	SwapOutRate      float64             `json:"swap_out_pages_per_second"`
+	Disk             map[string]DiskRate `json:"disks"`
+	Network          map[string]NetRate  `json:"networks"`
+	TotalDiskRead    float64             `json:"total_disk_read_bytes_per_second"`
+	TotalDiskWrite   float64             `json:"total_disk_write_bytes_per_second"`
+	TotalRX          float64             `json:"total_rx_bytes_per_second"`
+	TotalTX          float64             `json:"total_tx_bytes_per_second"`
+	Pressure         map[string]PSI      `json:"pressure"`
+	Cgroup           Cgroup              `json:"cgroup"`
+	CgroupCPUPercent float64             `json:"cgroup_cpu_percent"`
+	CgroupIORead     float64             `json:"cgroup_io_read_bytes_per_second"`
+	CgroupIOWrite    float64             `json:"cgroup_io_write_bytes_per_second"`
+	Alerts           []Alert             `json:"alerts"`
+	Errors           []string            `json:"errors,omitempty"`
+}
+
+type Statistics struct {
+	Count int     `json:"count"`
+	Mean  float64 `json:"mean"`
+	M2    float64 `json:"m2"`
+}
+
+func (s *Statistics) Add(v float64) {
+	s.Count++
+	d := v - s.Mean
+	s.Mean += d / float64(s.Count)
+	s.M2 += d * (v - s.Mean)
+}
+func (s Statistics) Std() float64 {
+	if s.Count < 2 {
+		return 0
+	}
+	return math.Sqrt(s.M2 / float64(s.Count-1))
+}
+func (s Statistics) Z(v float64) float64 {
+	sd := s.Std()
+	if sd == 0 {
+		return 0
+	}
+	return (v - s.Mean) / sd
+}
+
+type Baselines struct {
+	mu      sync.Mutex
+	Metrics map[string]*Statistics `json:"metrics"`
+}
+
+func newBaselines() *Baselines { return &Baselines{Metrics: make(map[string]*Statistics)} }
+func (b *Baselines) Check(metric string, v float64, min int, threshold float64) (float64, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.Metrics[metric]
+	if st == nil {
+		st = &Statistics{}
+		b.Metrics[metric] = st
+	}
+	z := st.Z(v)
+	anomaly := st.Count >= min && st.Std() > 0 && math.Abs(z) >= threshold
+	st.Add(v)
+	return z, anomaly
+}
+func (b *Baselines) Save(path string) error {
 	if path == "" {
-		return nil, errors.New("csv path cannot be empty")
+		return nil
 	}
-
-	dir := filepath.Dir(path)
-	if dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("failed to create csv directory: %w", err)
-		}
-	}
-
-	needsHeader := false
-	info, err := os.Stat(path)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
-		if os.IsNotExist(err) {
-			needsHeader = true
-		} else {
-			return nil, fmt.Errorf("failed to stat csv file: %w", err)
-		}
-	} else if info.Size() == 0 {
-		needsHeader = true
+		return err
 	}
-
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open csv file: %w", err)
+	if err = os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		return err
 	}
-
-	w := csv.NewWriter(f)
-
-	if needsHeader {
-		err = w.Write([]string{
-			"timestamp_unix",
-			"timestamp_iso",
-			"host",
-			"elapsed_seconds",
-			"cpu_usage_percent",
-			"load1",
-			"load5",
-			"load15",
-			"mem_total_bytes",
-			"mem_available_bytes",
-			"mem_used_bytes",
-			"mem_used_percent",
-			"swap_total_bytes",
-			"swap_free_bytes",
-			"swap_used_bytes",
-			"swap_used_percent",
-			"pswpin_total",
-			"pswpout_total",
-			"swapin_rate_per_s",
-			"swapout_rate_per_s",
-			"read_ios_total",
-			"write_ios_total",
-			"read_iops",
-			"write_iops",
-			"rx_bytes_total",
-			"tx_bytes_total",
-			"rx_rate_Bps",
-			"tx_rate_Bps",
-		})
-		if err != nil {
-			f.Close()
-			return nil, fmt.Errorf("failed to write csv header: %w", err)
-		}
-		w.Flush()
-		if err := w.Error(); err != nil {
-			f.Close()
-			return nil, fmt.Errorf("failed to flush csv header: %w", err)
-		}
+	tmp := path + ".tmp"
+	if err = os.WriteFile(tmp, data, 0600); err != nil {
+		return err
 	}
-
-	return &CSVWriter{
-		path:   path,
-		file:   f,
-		writer: w,
-	}, nil
+	return os.Rename(tmp, path)
 }
-
-func (cw *CSVWriter) Append(d DerivedSnapshot) error {
-	cw.mu.Lock()
-	defer cw.mu.Unlock()
-
-	cpu := ""
-	if d.CPUUsagePercent != nil {
-		cpu = fmt.Sprintf("%.6f", *d.CPUUsagePercent)
+func loadBaselines(path string) (*Baselines, error) {
+	b := newBaselines()
+	if path == "" {
+		return b, nil
 	}
-
-	err := cw.writer.Write([]string{
-		strconv.FormatInt(d.TimestampUnix, 10),
-		d.Timestamp.Format(time.RFC3339),
-		d.Host,
-		fmt.Sprintf("%.6f", d.ElapsedSeconds),
-		cpu,
-		fmt.Sprintf("%.6f", d.Load1),
-		fmt.Sprintf("%.6f", d.Load5),
-		fmt.Sprintf("%.6f", d.Load15),
-		strconv.FormatUint(d.MemTotalBytes, 10),
-		strconv.FormatUint(d.MemAvailable, 10),
-		strconv.FormatUint(d.MemUsedBytes, 10),
-		fmt.Sprintf("%.6f", d.MemUsedPercent),
-		strconv.FormatUint(d.SwapTotalBytes, 10),
-		strconv.FormatUint(d.SwapFreeBytes, 10),
-		strconv.FormatUint(d.SwapUsedBytes, 10),
-		fmt.Sprintf("%.6f", d.SwapUsedPercent),
-		strconv.FormatUint(d.PSwpInTotal, 10),
-		strconv.FormatUint(d.PSwpOutTotal, 10),
-		fmt.Sprintf("%.6f", d.SwapInRate),
-		fmt.Sprintf("%.6f", d.SwapOutRate),
-		strconv.FormatUint(d.ReadIOsTotal, 10),
-		strconv.FormatUint(d.WriteIOsTotal, 10),
-		fmt.Sprintf("%.6f", d.ReadIOPS),
-		fmt.Sprintf("%.6f", d.WriteIOPS),
-		strconv.FormatUint(d.RXBytesTotal, 10),
-		strconv.FormatUint(d.TXBytesTotal, 10),
-		fmt.Sprintf("%.6f", d.RXRateBPS),
-		fmt.Sprintf("%.6f", d.TXRateBPS),
-	})
-	if err != nil {
-		return fmt.Errorf("failed to write csv record: %w", err)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return b, nil
 	}
-	cw.writer.Flush()
-	if err := cw.writer.Error(); err != nil {
-		return fmt.Errorf("failed to flush csv writer: %w", err)
-	}
-	if err := cw.file.Sync(); err != nil {
-		return fmt.Errorf("failed to sync csv file: %w", err)
-	}
-	return nil
-}
-
-func (cw *CSVWriter) Close() error {
-	cw.mu.Lock()
-	defer cw.mu.Unlock()
-
-	if cw.writer != nil {
-		cw.writer.Flush()
-		if err := cw.writer.Error(); err != nil {
-			return fmt.Errorf("failed to flush csv writer on close: %w", err)
-		}
-	}
-	if cw.file != nil {
-		if err := cw.file.Sync(); err != nil {
-			return fmt.Errorf("failed to sync csv file on close: %w", err)
-		}
-		if err := cw.file.Close(); err != nil {
-			return fmt.Errorf("failed to close csv file: %w", err)
-		}
-	}
-	return nil
-}
-
-type Collector struct {
-	Hostname string
-}
-
-func NewCollector() *Collector {
-	host, err := os.Hostname()
-	if err != nil || host == "" {
-		host = "unknown"
-	}
-	return &Collector{Hostname: host}
-}
-
-func (c *Collector) Collect() (RawSnapshot, error) {
-	load1, load5, load15, err := c.readLoad()
-	if err != nil {
-		return RawSnapshot{}, fmt.Errorf("failed to read load: %w", err)
-	}
-
-	memTotal, memAvail, swapTotal, swapFree, err := c.readMemInfo()
-	if err != nil {
-		return RawSnapshot{}, fmt.Errorf("failed to read meminfo: %w", err)
-	}
-
-	pswpIn, pswpOut, err := c.readVMStat()
-	if err != nil {
-		return RawSnapshot{}, fmt.Errorf("failed to read vmstat: %w", err)
-	}
-
-	cpuIdle, cpuTotal, err := c.readCPU()
-	if err != nil {
-		return RawSnapshot{}, fmt.Errorf("failed to read cpu: %w", err)
-	}
-
-	readIOs, writeIOs, err := c.readDiskStats()
-	if err != nil {
-		return RawSnapshot{}, fmt.Errorf("failed to read diskstats: %w", err)
-	}
-
-	rxBytes, txBytes, err := c.readNetDev()
-	if err != nil {
-		return RawSnapshot{}, fmt.Errorf("failed to read netdev: %w", err)
-	}
-
-	snapshot := RawSnapshot{
-		Timestamp:         time.Now().UTC(),
-		Host:              c.Hostname,
-		Load1:             load1,
-		Load5:             load5,
-		Load15:            load15,
-		MemTotalBytes:     memTotal,
-		MemAvailableBytes: memAvail,
-		SwapTotalBytes:    swapTotal,
-		SwapFreeBytes:     swapFree,
-		PSwpInTotal:       pswpIn,
-		PSwpOutTotal:      pswpOut,
-		CPUIDleTotal:      cpuIdle,
-		CPUTotal:          cpuTotal,
-		ReadIOsTotal:      readIOs,
-		WriteIOsTotal:     writeIOs,
-		RXBytesTotal:      rxBytes,
-		TXBytesTotal:      txBytes,
-	}
-
-	if err := snapshot.Validate(); err != nil {
-		return RawSnapshot{}, fmt.Errorf("invalid snapshot: %w", err)
-	}
-
-	return snapshot, nil
-}
-
-func (c *Collector) readFileLines(path string) ([]string, error) {
-	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	var lines []string
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-	}
-	if err := scanner.Err(); err != nil {
+	if err = json.Unmarshal(data, b); err != nil {
 		return nil, err
 	}
-	return lines, nil
+	if b.Metrics == nil {
+		b.Metrics = make(map[string]*Statistics)
+	}
+	return b, nil
 }
 
-func (c *Collector) readLoad() (float64, float64, float64, error) {
-	lines, err := c.readFileLines("/proc/loadavg")
-	if err != nil {
-		return 0, 0, 0, err
+func read(path string) (string, error) { b, e := os.ReadFile(path); return string(b), e }
+func number(s string) uint64           { v, _ := strconv.ParseUint(strings.TrimSpace(s), 10, 64); return v }
+func floating(s string) float64        { v, _ := strconv.ParseFloat(strings.TrimSpace(s), 64); return v }
+func fieldsMap(path string) (map[string]uint64, error) {
+	s, e := read(path)
+	if e != nil {
+		return nil, e
 	}
-	if len(lines) == 0 {
-		return 0, 0, 0, errors.New("empty loadavg")
+	m := make(map[string]uint64)
+	for _, line := range strings.Split(s, "\n") {
+		f := strings.Fields(strings.ReplaceAll(line, ":", ""))
+		if len(f) >= 2 {
+			m[f[0]] = number(f[1])
+		}
 	}
-
-	fields := strings.Fields(lines[0])
-	if len(fields) < 3 {
-		return 0, 0, 0, errors.New("invalid loadavg format")
-	}
-
-	l1, err1 := strconv.ParseFloat(fields[0], 64)
-	l5, err2 := strconv.ParseFloat(fields[1], 64)
-	l15, err3 := strconv.ParseFloat(fields[2], 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return 0, 0, 0, errors.New("invalid load values")
-	}
-	return l1, l5, l15, nil
+	return m, nil
 }
-
-func (c *Collector) readMemInfo() (uint64, uint64, uint64, uint64, error) {
-	lines, err := c.readFileLines("/proc/meminfo")
-	if err != nil {
-		return 0, 0, 0, 0, err
+func readCPU() (CPU, error) {
+	s, e := read("/proc/stat")
+	if e != nil {
+		return CPU{}, e
 	}
-
-	values := map[string]uint64{}
-	for _, line := range lines {
-		if !strings.Contains(line, ":") {
+	for _, line := range strings.Split(s, "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 9 && f[0] == "cpu" {
+			v := make([]uint64, 8)
+			for i := range v {
+				v[i] = number(f[i+1])
+			}
+			return CPU{v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]}, nil
+		}
+	}
+	return CPU{}, errors.New("aggregate cpu counters unavailable")
+}
+func readLoad() ([3]float64, error) {
+	s, e := read("/proc/loadavg")
+	if e != nil {
+		return [3]float64{}, e
+	}
+	f := strings.Fields(s)
+	if len(f) < 3 {
+		return [3]float64{}, errors.New("invalid loadavg")
+	}
+	return [3]float64{floating(f[0]), floating(f[1]), floating(f[2])}, nil
+}
+func readMemory() (uint64, uint64, uint64, uint64, error) {
+	m, e := fieldsMap("/proc/meminfo")
+	if e != nil {
+		return 0, 0, 0, 0, e
+	}
+	available, ok := m["MemAvailable"]
+	if !ok {
+		available = m["MemFree"]
+	}
+	return m["MemTotal"] * 1024, available * 1024, m["SwapTotal"] * 1024, m["SwapFree"] * 1024, nil
+}
+func readDisks() (map[string]Disk, error) {
+	s, e := read("/proc/diskstats")
+	if e != nil {
+		return nil, e
+	}
+	out := make(map[string]Disk)
+	for _, line := range strings.Split(s, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 14 {
 			continue
 		}
+		name := f[2]
+		if strings.HasPrefix(name, "loop") || strings.HasPrefix(name, "ram") || strings.HasPrefix(name, "zram") {
+			continue
+		}
+		out[name] = Disk{Reads: number(f[3]), Writes: number(f[7]), ReadSectors: number(f[5]), WriteSectors: number(f[9]), ReadMS: number(f[6]), WriteMS: number(f[10]), BusyMS: number(f[12]), WeightedMS: number(f[13])}
+	}
+	return out, nil
+}
+func readNetworks() (map[string]Net, error) {
+	s, e := read("/proc/net/dev")
+	if e != nil {
+		return nil, e
+	}
+	out := make(map[string]Net)
+	for _, line := range strings.Split(s, "\n") {
 		parts := strings.SplitN(line, ":", 2)
-		key := strings.TrimSpace(parts[0])
-		fields := strings.Fields(parts[1])
-		if len(fields) == 0 {
+		if len(parts) != 2 {
 			continue
 		}
-		v, err := strconv.ParseUint(fields[0], 10, 64)
-		if err != nil {
+		name := strings.TrimSpace(parts[0])
+		if name == "lo" {
 			continue
 		}
-		values[key] = v * 1024
+		f := strings.Fields(parts[1])
+		if len(f) < 16 {
+			continue
+		}
+		out[name] = Net{RX: number(f[0]), TX: number(f[8]), RXPackets: number(f[1]), TXPackets: number(f[9]), RXErrors: number(f[2]), TXErrors: number(f[10]), RXDrops: number(f[3]), TXDrops: number(f[11])}
 	}
-
-	memTotal := values["MemTotal"]
-	memAvail := values["MemAvailable"]
-	if memAvail == 0 {
-		memAvail = values["MemFree"]
-	}
-
-	return memTotal, memAvail, values["SwapTotal"], values["SwapFree"], nil
+	return out, nil
 }
-
-func (c *Collector) readVMStat() (uint64, uint64, error) {
-	lines, err := c.readFileLines("/proc/vmstat")
-	if err != nil {
-		return 0, 0, err
+func parsePSI(path string) (PSI, error) {
+	s, e := read(path)
+	if e != nil {
+		return PSI{}, e
 	}
-
-	var in, out uint64
-	for _, line := range lines {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	p := PSI{Available: true}
+	for _, line := range strings.Split(s, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
 			continue
 		}
-		v, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil {
-			continue
-		}
-		switch fields[0] {
-		case "pswpin":
-			in = v
-		case "pswpout":
-			out = v
-		}
-	}
-
-	return in, out, nil
-}
-
-const (
-	cpuFieldUser = iota
-	cpuFieldNice
-	cpuFieldSystem
-	cpuFieldIdle
-	cpuFieldIowait
-	cpuFieldIrq
-	cpuFieldSoftirq
-	cpuFieldSteal
-	cpuFieldGuest
-	cpuFieldGuestNice
-)
-
-func (c *Collector) readCPU() (uint64, uint64, error) {
-	lines, err := c.readFileLines("/proc/stat")
-	if err != nil {
-		return 0, 0, err
-	}
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
-		return 0, 0, errors.New("invalid cpu stat")
-	}
-
-	fields := strings.Fields(lines[0])
-	if len(fields) < 5 || fields[0] != "cpu" {
-		return 0, 0, errors.New("invalid cpu format")
-	}
-
-	var total uint64
-	var idle uint64
-
-	for i, s := range fields[1:] {
-		v, err := strconv.ParseUint(s, 10, 64)
-		if err != nil {
-			return 0, 0, fmt.Errorf("invalid cpu value: %w", err)
-		}
-		total += v
-		if i == cpuFieldIdle {
-			idle += v
-		}
-	}
-
-	if total == 0 {
-		return 0, 0, errors.New("cpu total is zero")
-	}
-
-	return idle, total, nil
-}
-
-func (c *Collector) readDiskStats() (uint64, uint64, error) {
-	lines, err := c.readFileLines("/proc/diskstats")
-	if err != nil {
-		return 0, 0, err
-	}
-
-	var r, w uint64
-	for _, line := range lines {
-		fields := strings.Fields(line)
-		if len(fields) < 14 {
-			continue
-		}
-		dev := fields[2]
-		if strings.HasPrefix(dev, "loop") || strings.HasPrefix(dev, "ram") || strings.HasPrefix(dev, "docker") || strings.HasPrefix(dev, "veth") {
-			continue
-		}
-		ri, err1 := strconv.ParseUint(fields[3], 10, 64)
-		wi, err2 := strconv.ParseUint(fields[7], 10, 64)
-		if err1 != nil || err2 != nil {
-			continue
-		}
-		r += ri
-		w += wi
-	}
-
-	return r, w, nil
-}
-
-func (c *Collector) readNetDev() (uint64, uint64, error) {
-	lines, err := c.readFileLines("/proc/net/dev")
-	if err != nil {
-		return 0, 0, err
-	}
-	if len(lines) < 3 {
-		return 0, 0, errors.New("invalid /proc/net/dev")
-	}
-
-	var rx, tx uint64
-	for _, line := range lines[2:] {
-		if !strings.Contains(line, ":") {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		iface := strings.TrimSpace(parts[0])
-		if iface == "lo" || strings.HasPrefix(iface, "docker") || strings.HasPrefix(iface, "veth") || strings.HasPrefix(iface, "br-") {
-			continue
-		}
-		fields := strings.Fields(parts[1])
-		if len(fields) < 9 {
-			continue
-		}
-		rxv, err1 := strconv.ParseUint(fields[0], 10, 64)
-		txv, err2 := strconv.ParseUint(fields[8], 10, 64)
-		if err1 != nil || err2 != nil {
-			continue
-		}
-		rx += rxv
-		tx += txv
-	}
-
-	return rx, tx, nil
-}
-
-func (c *Collector) Derive(prev *RawSnapshot, curr RawSnapshot) DerivedSnapshot {
-	memUsed := clampSub(curr.MemTotalBytes, curr.MemAvailableBytes)
-	swapUsed := clampSub(curr.SwapTotalBytes, curr.SwapFreeBytes)
-
-	out := DerivedSnapshot{
-		Timestamp:       curr.Timestamp,
-		TimestampUnix:   curr.Timestamp.Unix(),
-		Host:            curr.Host,
-		Load1:           curr.Load1,
-		Load5:           curr.Load5,
-		Load15:          curr.Load15,
-		MemTotalBytes:   curr.MemTotalBytes,
-		MemAvailable:    curr.MemAvailableBytes,
-		MemUsedBytes:    memUsed,
-		MemUsedPercent:  percent(memUsed, curr.MemTotalBytes),
-		SwapTotalBytes:  curr.SwapTotalBytes,
-		SwapFreeBytes:   curr.SwapFreeBytes,
-		SwapUsedBytes:   swapUsed,
-		SwapUsedPercent: percent(swapUsed, curr.SwapTotalBytes),
-		PSwpInTotal:     curr.PSwpInTotal,
-		PSwpOutTotal:    curr.PSwpOutTotal,
-		ReadIOsTotal:    curr.ReadIOsTotal,
-		WriteIOsTotal:   curr.WriteIOsTotal,
-		RXBytesTotal:    curr.RXBytesTotal,
-		TXBytesTotal:    curr.TXBytesTotal,
-	}
-
-	if prev == nil {
-		return out
-	}
-
-	if prev.Host != curr.Host {
-		return out
-	}
-
-	elapsed := curr.Timestamp.Sub(prev.Timestamp).Seconds()
-	if elapsed <= 0 {
-		return out
-	}
-
-	out.ElapsedSeconds = elapsed
-	out.SwapInRate = delta(prev.PSwpInTotal, curr.PSwpInTotal, elapsed)
-	out.SwapOutRate = delta(prev.PSwpOutTotal, curr.PSwpOutTotal, elapsed)
-	out.ReadIOPS = delta(prev.ReadIOsTotal, curr.ReadIOsTotal, elapsed)
-	out.WriteIOPS = delta(prev.WriteIOsTotal, curr.WriteIOsTotal, elapsed)
-	out.RXRateBPS = delta(prev.RXBytesTotal, curr.RXBytesTotal, elapsed)
-	out.TXRateBPS = delta(prev.TXBytesTotal, curr.TXBytesTotal, elapsed)
-
-	if curr.CPUTotal >= prev.CPUTotal && curr.CPUIDleTotal >= prev.CPUIDleTotal {
-		totalDelta := curr.CPUTotal - prev.CPUTotal
-		idleDelta := curr.CPUIDleTotal - prev.CPUIDleTotal
-		if totalDelta > 0 {
-			v := 100.0 * (1.0 - float64(idleDelta)/float64(totalDelta))
-			if v < 0 {
-				v = 0
+		vals := map[string]string{}
+		for _, kv := range f[1:] {
+			parts := strings.SplitN(kv, "=", 2)
+			if len(parts) == 2 {
+				vals[parts[0]] = parts[1]
 			}
-			if v > 100 {
-				v = 100
-			}
-			out.CPUUsagePercent = &v
 		}
-	} else if curr.CPUTotal >= prev.CPUTotal && curr.CPUIDleTotal < prev.CPUIDleTotal {
-		totalDelta := curr.CPUTotal - prev.CPUTotal
-		if totalDelta > 0 {
-			v := 100.0
-			out.CPUUsagePercent = &v
+		if f[0] == "some" {
+			p.Some10 = floating(vals["avg10"])
+			p.Some60 = floating(vals["avg60"])
+			p.Some300 = floating(vals["avg300"])
+			p.SomeTotal = number(vals["total"])
 		}
-	}
-
-	return out
-}
-
-func clampSub(a, b uint64) uint64 {
-	if a < b {
-		return 0
-	}
-	return a - b
-}
-
-func delta(prev, curr uint64, elapsed float64) float64 {
-	if curr < prev || elapsed <= 0 {
-		return 0
-	}
-	diff := float64(curr - prev)
-	if diff < 0 || elapsed < 0.000001 {
-		return 0
-	}
-	return diff / elapsed
-}
-
-func percent(v, total uint64) float64 {
-	if total == 0 {
-		return 0
-	}
-	return float64(v) / float64(total) * 100
-}
-
-func sleepInterruptible(d time.Duration, ctx context.Context) bool {
-	if d <= 0 {
-		return true
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
-func usage() string {
-	return strings.TrimSpace(`
-usage: perfdelta [options]
-
-options:
-  -i, --interval <seconds>   sample interval, non-negative float
-  -c, --count <n>            number of emitted samples in interval mode
-  --warmup-ms <ms>           warmup delay for single-shot mode
-  --framed                   framed terminal output
-  --json                     JSON output
-  --csv <path>               append CSV output
-  --version                  show version
-  -h, --help                 show this help
-`)
-}
-
-func parseArgs(args []string) (Config, error) {
-	cfg := Config{
-		Interval: 0,
-		Count:    0,
-		Framed:   false,
-		JSON:     false,
-		CSVPath:  "",
-		WarmupMS: 250,
-	}
-
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "-h", "--help":
-			return cfg, errors.New(usage())
-		case "--version":
-			return cfg, fmt.Errorf("perfdelta version %s", version)
-		case "-i", "--interval":
-			if i+1 >= len(args) {
-				return cfg, errors.New("missing value for interval")
-			}
-			v, err := strconv.ParseFloat(args[i+1], 64)
-			if err != nil || v < 0 {
-				return cfg, errors.New("interval must be a non-negative number")
-			}
-			cfg.Interval = v
-			i++
-		case "-c", "--count":
-			if i+1 >= len(args) {
-				return cfg, errors.New("missing value for count")
-			}
-			v, err := strconv.Atoi(args[i+1])
-			if err != nil || v < 0 {
-				return cfg, errors.New("count must be a non-negative integer")
-			}
-			cfg.Count = v
-			i++
-		case "--warmup-ms":
-			if i+1 >= len(args) {
-				return cfg, errors.New("missing value for warmup-ms")
-			}
-			v, err := strconv.Atoi(args[i+1])
-			if err != nil || v < 0 {
-				return cfg, errors.New("warmup-ms must be a non-negative integer")
-			}
-			cfg.WarmupMS = v
-			i++
-		case "--framed":
-			cfg.Framed = true
-		case "--json":
-			cfg.JSON = true
-		case "--csv":
-			if i+1 >= len(args) {
-				return cfg, errors.New("missing value for csv")
-			}
-			cfg.CSVPath = args[i+1]
-			i++
-		default:
-			return cfg, fmt.Errorf("unknown argument: %s", args[i])
+		if f[0] == "full" {
+			p.Full10 = floating(vals["avg10"])
+			p.Full60 = floating(vals["avg60"])
+			p.Full300 = floating(vals["avg300"])
+			p.FullTotal = number(vals["total"])
 		}
 	}
-
-	return cfg, nil
+	return p, nil
 }
-
-func output(d DerivedSnapshot, framed bool, jsonMode bool) error {
-	if jsonMode {
-		b, err := json.MarshalIndent(d, "", "  ")
-		if err != nil {
-			return fmt.Errorf("failed to marshal json: %w", err)
-		}
-		fmt.Println(string(b))
-		return nil
+func safeCgroupPath(root, relative string) (string, error) {
+	if !filepath.IsAbs(relative) {
+		return "", errors.New("cgroup path must be absolute")
 	}
-	if framed {
-		printFramed(d)
-		return nil
+	root = filepath.Clean(root)
+	p := filepath.Join(root, strings.TrimPrefix(filepath.Clean(relative), "/"))
+	rel, e := filepath.Rel(root, p)
+	if e != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", errors.New("cgroup path escapes root")
 	}
-	fmt.Println(formatLine(d))
-	return nil
+	return p, nil
 }
-
-func formatLine(d DerivedSnapshot) string {
-	cpu := d.CPUUsageText()
-	return fmt.Sprintf(
-		"%d %s elapsed=%.3fs cpu=%s load=%.2f/%.2f/%.2f mem=%.1f%% swap=%.1f%% swap_delta=%.2f/%.2f disk_delta=%.2f/%.2f net_delta=%.2f/%.2f",
-		d.TimestampUnix,
-		d.Host,
-		d.ElapsedSeconds,
-		cpu,
-		d.Load1,
-		d.Load5,
-		d.Load15,
-		d.MemUsedPercent,
-		d.SwapUsedPercent,
-		d.SwapInRate,
-		d.SwapOutRate,
-		d.ReadIOPS,
-		d.WriteIOPS,
-		d.RXRateBPS,
-		d.TXRateBPS,
-	)
-}
-
-func printFramed(d DerivedSnapshot) {
-	lines := []string{
-		fmt.Sprintf("PERF-CHECK DELTA  host=%s  ts=%d  elapsed=%.3fs", d.Host, d.TimestampUnix, d.ElapsedSeconds),
-		fmt.Sprintf("CPU  usage=%s    LOAD  %.2f/%.2f/%.2f", d.CPUUsageText(), d.Load1, d.Load5, d.Load15),
-		fmt.Sprintf("MEM  used=%s (%.1f%%)    available=%s    total=%s", fmtBytes(d.MemUsedBytes), d.MemUsedPercent, fmtBytes(d.MemAvailable), fmtBytes(d.MemTotalBytes)),
-		fmt.Sprintf("SWAP used=%s (%.1f%%)    free=%s    total=%s", fmtBytes(d.SwapUsedBytes), d.SwapUsedPercent, fmtBytes(d.SwapFreeBytes), fmtBytes(d.SwapTotalBytes)),
-		fmt.Sprintf("SWAP Δ in=%s    out=%s    totals=%d/%d", fmtOps(d.SwapInRate), fmtOps(d.SwapOutRate), d.PSwpInTotal, d.PSwpOutTotal),
-		fmt.Sprintf("DISK Δ read=%s    write=%s    totals=%d/%d", fmtOps(d.ReadIOPS), fmtOps(d.WriteIOPS), d.ReadIOsTotal, d.WriteIOsTotal),
-		fmt.Sprintf("NET  Δ rx=%s    tx=%s    totals=%d/%d", fmtRate(d.RXRateBPS), fmtRate(d.TXRateBPS), d.RXBytesTotal, d.TXBytesTotal),
+func readCgroup(relative string) (Cgroup, error) {
+	cg := Cgroup{Path: relative, MemoryEvents: make(map[string]uint64), PSI: make(map[string]PSI)}
+	if relative == "" {
+		return cg, nil
 	}
-
-	width := 60
-	for _, line := range lines {
-		if len(line)+4 > width {
-			width = len(line) + 4
-		}
+	root, e := safeCgroupPath("/sys/fs/cgroup", relative)
+	if e != nil {
+		return cg, e
 	}
-
-	fmt.Println("┌" + strings.Repeat("─", width-2) + "┐")
-	for i, line := range lines {
-		fmt.Printf("│ %-*s │\n", width-4, line)
-		if i == 0 {
-			fmt.Println("├" + strings.Repeat("─", width-2) + "┤")
-		}
+	if _, e = os.Stat(root); e != nil {
+		return cg, e
 	}
-	fmt.Println("└" + strings.Repeat("─", width-2) + "┘")
-}
-
-func fmtBytes(value uint64) string {
-	units := []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB"}
-	v := float64(value)
-	idx := 0
-	for v >= 1024 && idx < len(units)-1 {
-		v /= 1024
-		idx++
+	cg.Available = true
+	cpu, _ := fieldsMap(filepath.Join(root, "cpu.stat"))
+	cg.CPUUsage = cpu["usage_usec"]
+	cg.CPUThrottled = cpu["throttled_usec"]
+	if s, e := read(filepath.Join(root, "memory.current")); e == nil {
+		cg.MemoryCurrent = number(s)
 	}
-	return fmt.Sprintf("%.1f %s", v, units[idx])
-}
-
-func fmtRate(value float64) string {
-	units := []string{"B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s"}
-	v := value
-	idx := 0
-	for v >= 1024 && idx < len(units)-1 {
-		v /= 1024
-		idx++
+	if s, e := read(filepath.Join(root, "memory.max")); e == nil {
+		cg.MemoryMax = strings.TrimSpace(s)
 	}
-	return fmt.Sprintf("%.2f %s", v, units[idx])
-}
-
-func fmtOps(value float64) string {
-	if value >= 1_000_000_000 {
-		return fmt.Sprintf("%.2f G/s", value/1_000_000_000)
+	if m, e := fieldsMap(filepath.Join(root, "memory.events")); e == nil {
+		cg.MemoryEvents = m
 	}
-	if value >= 1_000_000 {
-		return fmt.Sprintf("%.2f M/s", value/1_000_000)
+	if s, e := read(filepath.Join(root, "pids.current")); e == nil {
+		cg.PIDs = number(s)
 	}
-	if value >= 1_000 {
-		return fmt.Sprintf("%.2f K/s", value/1_000)
-	}
-	return fmt.Sprintf("%.2f /s", value)
-}
-
-func main() {
-	cfg, err := parseArgs(os.Args[1:])
-	if err != nil {
-		msg := err.Error()
-		if strings.HasPrefix(msg, "usage:") || strings.HasPrefix(msg, "perfdelta version") {
-			fmt.Println(msg)
-			os.Exit(0)
-		}
-		fmt.Fprintln(os.Stderr, msg)
-		fmt.Fprintln(os.Stderr)
-		fmt.Fprintln(os.Stderr, usage())
-		os.Exit(1)
-	}
-
-	if cfg.Interval > 0 && cfg.Count == 0 {
-		fmt.Fprintln(os.Stderr, "warning: no count specified, running indefinitely")
-	}
-
-	var csvWriter *CSVWriter
-	if cfg.CSVPath != "" {
-		csvWriter, err = NewCSVWriter(cfg.CSVPath)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		defer func() {
-			if csvWriter != nil {
-				if err := csvWriter.Close(); err != nil {
-					fmt.Fprintln(os.Stderr, err)
+	if s, e := read(filepath.Join(root, "io.stat")); e == nil {
+		for _, line := range strings.Split(s, "\n") {
+			for _, token := range strings.Fields(line) {
+				parts := strings.SplitN(token, "=", 2)
+				if len(parts) != 2 {
+					continue
+				}
+				switch parts[0] {
+				case "rbytes":
+					cg.IORead += number(parts[1])
+				case "wbytes":
+					cg.IOWrite += number(parts[1])
 				}
 			}
-		}()
+		}
 	}
-
-	collector := NewCollector()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		<-sig
-		cancel()
-	}()
-
-	if cfg.Interval <= 0 {
-		first, err := collector.Collect()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+	for _, kind := range []string{"cpu", "memory", "io"} {
+		if p, e := parsePSI(filepath.Join(root, kind+".pressure")); e == nil {
+			cg.PSI[kind] = p
 		}
-
-		if !sleepInterruptible(time.Duration(cfg.WarmupMS)*time.Millisecond, ctx) {
-			return
+	}
+	return cg, nil
+}
+func collect(cfg Config) Snapshot {
+	host, _ := os.Hostname()
+	s := Snapshot{Time: time.Now().UTC(), Host: host, Disks: make(map[string]Disk), Networks: make(map[string]Net), Pressure: make(map[string]PSI)}
+	add := func(name string, e error) {
+		if e != nil {
+			s.Errors = append(s.Errors, name+": "+e.Error())
 		}
-
-		second, err := collector.Collect()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+	}
+	if b, e := read("/proc/sys/kernel/random/boot_id"); e == nil {
+		s.BootID = strings.TrimSpace(b)
+	}
+	var e error
+	s.CPU, e = readCPU()
+	add("cpu", e)
+	s.Load, e = readLoad()
+	add("load", e)
+	s.MemTotal, s.MemAvailable, s.SwapTotal, s.SwapFree, e = readMemory()
+	add("memory", e)
+	vm, err := fieldsMap("/proc/vmstat")
+	add("vmstat", err)
+	s.SwapIn = vm["pswpin"]
+	s.SwapOut = vm["pswpout"]
+	s.Disks, e = readDisks()
+	add("disks", e)
+	s.Networks, e = readNetworks()
+	add("networks", e)
+	for _, kind := range []string{"cpu", "memory", "io"} {
+		if p, e := parsePSI("/proc/pressure/" + kind); e == nil {
+			s.Pressure[kind] = p
 		}
-
-		derived := collector.Derive(&first, second)
-		if err := output(derived, cfg.Framed, cfg.JSON); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+	}
+	s.Cgroup, e = readCgroup(cfg.Cgroup)
+	add("cgroup", e)
+	return s
+}
+func diff(a, b uint64) uint64 {
+	if b < a {
+		return 0
+	}
+	return b - a
+}
+func rate(a, b uint64, sec float64) float64 {
+	if sec <= 0 || b < a {
+		return 0
+	}
+	return float64(b-a) / sec
+}
+func pct(n, d uint64) float64 {
+	if d == 0 {
+		return 0
+	}
+	return 100 * float64(n) / float64(d)
+}
+func derive(prev, curr Snapshot, cfg Config) Sample {
+	out := Sample{Time: curr.Time, Host: curr.Host, Load: curr.Load, Pressure: curr.Pressure, Cgroup: curr.Cgroup, Disk: make(map[string]DiskRate), Network: make(map[string]NetRate), Alerts: []Alert{}, Errors: curr.Errors}
+	out.MemoryPercent = pct(diff(curr.MemAvailable, curr.MemTotal), curr.MemTotal)
+	out.SwapPercent = pct(diff(curr.SwapFree, curr.SwapTotal), curr.SwapTotal)
+	if prev.Time.IsZero() || prev.BootID != curr.BootID || prev.Host != curr.Host {
+		out.Baseline = true
+		return out
+	}
+	sec := curr.Time.Sub(prev.Time).Seconds()
+	if sec <= 0 {
+		out.Baseline = true
+		return out
+	}
+	out.Elapsed = sec
+	total := diff(prev.CPU.Total(), curr.CPU.Total())
+	idle := diff(prev.CPU.IdleAll(), curr.CPU.IdleAll())
+	if total > 0 && idle <= total {
+		out.CPUPercent = 100 * (1 - float64(idle)/float64(total))
+	}
+	out.SwapInRate = rate(prev.SwapIn, curr.SwapIn, sec)
+	out.SwapOutRate = rate(prev.SwapOut, curr.SwapOut, sec)
+	for name, d := range curr.Disks {
+		p, ok := prev.Disks[name]
+		if !ok {
+			continue
 		}
-		if csvWriter != nil {
-			if err := csvWriter.Append(derived); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
+		r := DiskRate{ReadIOPS: rate(p.Reads, d.Reads, sec), WriteIOPS: rate(p.Writes, d.Writes, sec), ReadBPS: rate(p.ReadSectors, d.ReadSectors, sec) * 512, WriteBPS: rate(p.WriteSectors, d.WriteSectors, sec) * 512, BusyPercent: math.Min(100, rate(p.BusyMS, d.BusyMS, sec)/10)}
+		ops := diff(p.Reads, d.Reads) + diff(p.Writes, d.Writes)
+		if ops > 0 {
+			r.AwaitMS = float64(diff(p.ReadMS, d.ReadMS)+diff(p.WriteMS, d.WriteMS)) / float64(ops)
 		}
+		out.Disk[name] = r
+		if isWholeDisk(name) {
+			out.TotalDiskRead += r.ReadBPS
+			out.TotalDiskWrite += r.WriteBPS
+		}
+	}
+	for name, n := range curr.Networks {
+		p, ok := prev.Networks[name]
+		if !ok {
+			continue
+		}
+		r := NetRate{RXBPS: rate(p.RX, n.RX, sec), TXBPS: rate(p.TX, n.TX, sec), RXPackets: rate(p.RXPackets, n.RXPackets, sec), TXPackets: rate(p.TXPackets, n.TXPackets, sec), Errors: rate(p.RXErrors+p.TXErrors, n.RXErrors+n.TXErrors, sec), Drops: rate(p.RXDrops+p.TXDrops, n.RXDrops+n.TXDrops, sec)}
+		out.Network[name] = r
+		out.TotalRX += r.RXBPS
+		out.TotalTX += r.TXBPS
+	}
+	if curr.Cgroup.Available && prev.Cgroup.Available {
+		out.CgroupCPUPercent = rate(prev.Cgroup.CPUUsage, curr.Cgroup.CPUUsage, sec) / 10000
+		out.CgroupIORead = rate(prev.Cgroup.IORead, curr.Cgroup.IORead, sec)
+		out.CgroupIOWrite = rate(prev.Cgroup.IOWrite, curr.Cgroup.IOWrite, sec)
+	}
+	return out
+}
+func isWholeDisk(name string) bool {
+	if strings.HasPrefix(name, "dm-") || strings.HasPrefix(name, "md") {
+		return false
+	}
+	if strings.HasPrefix(name, "nvme") || strings.HasPrefix(name, "mmcblk") {
+		return !strings.Contains(name, "p")
+	}
+	if strings.HasPrefix(name, "sd") || strings.HasPrefix(name, "vd") || strings.HasPrefix(name, "xvd") {
+		return len(name) > 0 && (name[len(name)-1] < '0' || name[len(name)-1] > '9')
+	}
+	return false
+}
+func analyze(s *Sample, cfg Config, b *Baselines) {
+	if s.Baseline {
 		return
 	}
+	metrics := map[string]float64{"cpu.percent": s.CPUPercent, "memory.percent": s.MemoryPercent, "swap.in": s.SwapInRate, "swap.out": s.SwapOutRate, "disk.read": s.TotalDiskRead, "disk.write": s.TotalDiskWrite, "network.rx": s.TotalRX, "network.tx": s.TotalTX, "cgroup.cpu": s.CgroupCPUPercent}
+	for kind, p := range s.Pressure {
+		if p.Available {
+			metrics["psi."+kind+".some10"] = p.Some10
+			metrics["psi."+kind+".full10"] = p.Full10
+		}
+	}
+	keys := make([]string, 0, len(metrics))
+	for k := range metrics {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := metrics[k]
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		z, anomaly := b.Check(k, v, cfg.MinSamples, cfg.ZScore)
+		if anomaly {
+			s.Alerts = append(s.Alerts, Alert{Metric: k, Severity: "warning", Value: v, Reason: "statistical baseline deviation", ZScore: z})
+		}
+	}
+	threshold := func(k string, v, limit float64) {
+		if limit > 0 && v >= limit {
+			s.Alerts = append(s.Alerts, Alert{Metric: k, Severity: "critical", Value: v, Reason: fmt.Sprintf("threshold %.2f exceeded", limit)})
+		}
+	}
+	threshold("cpu.percent", s.CPUPercent, cfg.ThresholdCPU)
+	threshold("memory.percent", s.MemoryPercent, cfg.ThresholdMemory)
+	threshold("disk.write.bytes_per_second", s.TotalDiskWrite, cfg.ThresholdIO)
+	for k, p := range s.Pressure {
+		if p.Available {
+			threshold("psi."+k+".some10", p.Some10, cfg.ThresholdPSI)
+		}
+	}
+}
+func human(v float64) string {
+	units := []string{"B", "KiB", "MiB", "GiB", "TiB"}
+	i := 0
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	return fmt.Sprintf("%.1f %s", v, units[i])
+}
+func printText(s Sample, cfg Config) {
+	fmt.Printf("\nDELTA-SIGNAL v%s  %s  %s\n", version, s.Host, s.Time.Format(time.RFC3339))
+	if s.Baseline {
+		fmt.Println("BASELINE  waiting for next snapshot")
+		return
+	}
+	fmt.Printf("CPU %6.2f%%  LOAD %.2f %.2f %.2f  MEM %.2f%%  SWAP %.2f%%  ELAPSED %.2fs\n", s.CPUPercent, s.Load[0], s.Load[1], s.Load[2], s.MemoryPercent, s.SwapPercent, s.Elapsed)
+	fmt.Printf("SWAP in %.2f pages/s out %.2f pages/s  DISK read %s/s write %s/s\n", s.SwapInRate, s.SwapOutRate, human(s.TotalDiskRead), human(s.TotalDiskWrite))
+	fmt.Printf("NET rx %s/s tx %s/s\n", human(s.TotalRX), human(s.TotalTX))
+	for _, kind := range []string{"cpu", "memory", "io"} {
+		if p, ok := s.Pressure[kind]; ok && p.Available {
+			fmt.Printf("PSI %-6s some %.2f%%/%.2f%%/%.2f%% full %.2f%%/%.2f%%/%.2f%%\n", kind, p.Some10, p.Some60, p.Some300, p.Full10, p.Full60, p.Full300)
+		}
+	}
+	if s.Cgroup.Available {
+		fmt.Printf("CGROUP %s CPU %.2f%% MEM %s PIDS %d IO %s/s %s/s\n", s.Cgroup.Path, s.CgroupCPUPercent, human(float64(s.Cgroup.MemoryCurrent)), s.Cgroup.PIDs, human(s.CgroupIORead), human(s.CgroupIOWrite))
+	}
+	if cfg.Devices {
+		keys := make([]string, 0, len(s.Disk))
+		for k := range s.Disk {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			d := s.Disk[k]
+			fmt.Printf("DISK %-14s rIOPS %9.1f wIOPS %9.1f read %10s/s write %10s/s busy %5.1f%% await %7.2fms\n", k, d.ReadIOPS, d.WriteIOPS, human(d.ReadBPS), human(d.WriteBPS), d.BusyPercent, d.AwaitMS)
+		}
+	}
+	if cfg.Interfaces {
+		keys := make([]string, 0, len(s.Network))
+		for k := range s.Network {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			n := s.Network[k]
+			fmt.Printf("NET  %-14s rx %10s/s tx %10s/s errors %.2f/s drops %.2f/s\n", k, human(n.RXBPS), human(n.TXBPS), n.Errors, n.Drops)
+		}
+	}
+	for _, a := range s.Alerts {
+		fmt.Printf("ALERT %-8s %-28s value=%g z=%.2f %s\n", a.Severity, a.Metric, a.Value, a.ZScore, a.Reason)
+	}
+	for _, e := range s.Errors {
+		fmt.Printf("WARNING %s\n", e)
+	}
+}
 
-	var prev *RawSnapshot
+type Writer struct {
+	csvFile   *os.File
+	csvWriter *csv.Writer
+	jsonFile  *os.File
+}
+
+func newWriter(cfg Config) (*Writer, error) {
+	w := &Writer{}
+	if cfg.CSV != "" {
+		if e := os.MkdirAll(filepath.Dir(cfg.CSV), 0750); e != nil {
+			return nil, e
+		}
+		f, e := os.OpenFile(cfg.CSV, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
+		if e != nil {
+			return nil, e
+		}
+		w.csvFile = f
+		w.csvWriter = csv.NewWriter(f)
+		stat, e := f.Stat()
+		if e != nil {
+			w.Close()
+			return nil, e
+		}
+		if stat.Size() == 0 {
+			w.csvWriter.Write([]string{"time", "host", "elapsed_seconds", "cpu_percent", "memory_percent", "swap_percent", "swap_in_pages_per_second", "swap_out_pages_per_second", "disk_read_bytes_per_second", "disk_write_bytes_per_second", "network_rx_bytes_per_second", "network_tx_bytes_per_second", "cgroup_cpu_percent", "alerts"})
+			w.csvWriter.Flush()
+			if e = w.csvWriter.Error(); e != nil {
+				w.Close()
+				return nil, e
+			}
+		}
+	}
+	if cfg.JSONFile != "" {
+		if e := os.MkdirAll(filepath.Dir(cfg.JSONFile), 0750); e != nil {
+			w.Close()
+			return nil, e
+		}
+		f, e := os.OpenFile(cfg.JSONFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
+		if e != nil {
+			w.Close()
+			return nil, e
+		}
+		w.jsonFile = f
+	}
+	return w, nil
+}
+func (w *Writer) Write(s Sample) error {
+	if w.csvWriter != nil {
+		row := []string{s.Time.Format(time.RFC3339Nano), s.Host, fmt.Sprint(s.Elapsed), fmt.Sprint(s.CPUPercent), fmt.Sprint(s.MemoryPercent), fmt.Sprint(s.SwapPercent), fmt.Sprint(s.SwapInRate), fmt.Sprint(s.SwapOutRate), fmt.Sprint(s.TotalDiskRead), fmt.Sprint(s.TotalDiskWrite), fmt.Sprint(s.TotalRX), fmt.Sprint(s.TotalTX), fmt.Sprint(s.CgroupCPUPercent), fmt.Sprint(len(s.Alerts))}
+		if e := w.csvWriter.Write(row); e != nil {
+			return e
+		}
+		w.csvWriter.Flush()
+		if e := w.csvWriter.Error(); e != nil {
+			return e
+		}
+	}
+	if w.jsonFile != nil {
+		b, e := json.Marshal(s)
+		if e != nil {
+			return e
+		}
+		if _, e = w.jsonFile.Write(append(b, '\n')); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func (w *Writer) Close() error {
+	var first error
+	if w.csvWriter != nil {
+		w.csvWriter.Flush()
+		first = w.csvWriter.Error()
+	}
+	if w.csvFile != nil {
+		if e := w.csvFile.Close(); first == nil {
+			first = e
+		}
+	}
+	if w.jsonFile != nil {
+		if e := w.jsonFile.Close(); first == nil {
+			first = e
+		}
+	}
+	return first
+}
+func parse() (Config, error) {
+	var c Config
+	interval := flag.Duration("interval", time.Second, "sampling interval")
+	warmup := flag.Duration("warmup", 250*time.Millisecond, "single-shot sampling delay")
+	flag.IntVar(&c.Count, "count", 0, "number of emitted samples, zero for continuous mode")
+	flag.StringVar(&c.Format, "format", "text", "output format: text, json, ndjson")
+	flag.StringVar(&c.CSV, "csv", "", "append flat CSV records")
+	flag.StringVar(&c.JSONFile, "json-file", "", "append full JSONL records")
+	flag.StringVar(&c.Cgroup, "cgroup", "", "absolute cgroup v2 relative path, e.g. /system.slice")
+	flag.StringVar(&c.State, "state", "", "persistent anomaly baseline JSON file")
+	flag.Float64Var(&c.ZScore, "zscore", 3.0, "statistical anomaly Z-score threshold")
+	flag.IntVar(&c.MinSamples, "min-samples", 20, "minimum baseline observations")
+	flag.BoolVar(&c.Devices, "devices", false, "show per-device disk metrics")
+	flag.BoolVar(&c.Interfaces, "interfaces", false, "show per-interface network metrics")
+	flag.Float64Var(&c.ThresholdCPU, "cpu-alert", 95, "CPU utilization alert threshold percent")
+	flag.Float64Var(&c.ThresholdMemory, "memory-alert", 95, "memory utilization alert threshold percent")
+	flag.Float64Var(&c.ThresholdIO, "io-alert", 0, "disk write bytes per second alert threshold, zero disables")
+	flag.Float64Var(&c.ThresholdPSI, "psi-alert", 20, "PSI some avg10 threshold percent")
+	showVersion := flag.Bool("version", false, "print version")
+	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		os.Exit(0)
+	}
+	c.Interval = *interval
+	c.Warmup = *warmup
+	if c.Interval <= 0 || c.Warmup <= 0 || c.Count < 0 || c.MinSamples < 2 || c.ZScore <= 0 {
+		return c, errors.New("invalid sampling or anomaly configuration")
+	}
+	if c.Format != "text" && c.Format != "json" && c.Format != "ndjson" {
+		return c, errors.New("format must be text, json or ndjson")
+	}
+	return c, nil
+}
+func emit(s Sample, cfg Config) error {
+	switch cfg.Format {
+	case "json":
+		b, e := json.MarshalIndent(s, "", "  ")
+		if e != nil {
+			return e
+		}
+		fmt.Println(string(b))
+	case "ndjson":
+		b, e := json.Marshal(s)
+		if e != nil {
+			return e
+		}
+		fmt.Println(string(b))
+	default:
+		printText(s, cfg)
+	}
+	return nil
+}
+func run(cfg Config) error {
+	b, e := loadBaselines(cfg.State)
+	if e != nil {
+		return fmt.Errorf("load baseline: %w", e)
+	}
+	w, e := newWriter(cfg)
+	if e != nil {
+		return e
+	}
+	defer w.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	prev := collect(cfg)
+	if cfg.Count == 1 {
+		timer := time.NewTimer(cfg.Warmup)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+		}
+		curr := collect(cfg)
+		s := derive(prev, curr, cfg)
+		analyze(&s, cfg, b)
+		if e = emit(s, cfg); e != nil {
+			return e
+		}
+		if e = w.Write(s); e != nil {
+			return e
+		}
+		return b.Save(cfg.State)
+	}
+	ticker := time.NewTicker(cfg.Interval)
+	defer ticker.Stop()
 	emitted := 0
-
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		default:
-		}
-
-		curr, err := collector.Collect()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-
-		derived := collector.Derive(prev, curr)
-		if err := output(derived, cfg.Framed, cfg.JSON); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		if csvWriter != nil {
-			if err := csvWriter.Append(derived); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
+			return b.Save(cfg.State)
+		case <-ticker.C:
+			curr := collect(cfg)
+			s := derive(prev, curr, cfg)
+			analyze(&s, cfg, b)
+			if e = emit(s, cfg); e != nil {
+				return e
+			}
+			if e = w.Write(s); e != nil {
+				return e
+			}
+			prev = curr
+			emitted++
+			if cfg.State != "" && emitted%10 == 0 {
+				if e = b.Save(cfg.State); e != nil {
+					return e
+				}
+			}
+			if cfg.Count > 0 && emitted >= cfg.Count {
+				return b.Save(cfg.State)
 			}
 		}
-
-		prev = &curr
-		emitted++
-
-		if cfg.Count > 0 && emitted >= cfg.Count {
-			break
-		}
-
-		if !sleepInterruptible(time.Duration(cfg.Interval*float64(time.Second)), ctx) {
-			return
-		}
+	}
+}
+func main() {
+	cfg, e := parse()
+	if e == nil {
+		e = run(cfg)
+	}
+	if e != nil {
+		fmt.Fprintln(os.Stderr, "delta-signal:", e)
+		os.Exit(1)
 	}
 }
