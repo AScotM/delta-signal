@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -19,7 +20,7 @@ import (
 	"time"
 )
 
-const version = "2.0.0"
+const version = "3.0.0"
 
 type Config struct {
 	Interval        time.Duration
@@ -31,6 +32,9 @@ type Config struct {
 	Cgroup          string
 	State           string
 	History         int
+	Dashboard       bool
+	LearnAnomalies  bool
+	Replay          string
 	ZScore          float64
 	MinSamples      int
 	Devices         bool
@@ -126,6 +130,7 @@ type DiskRate struct {
 	WriteBPS    float64 `json:"write_bytes_per_second"`
 	BusyPercent float64 `json:"busy_percent"`
 	AwaitMS     float64 `json:"await_ms"`
+	QueueDepth  float64 `json:"queue_depth"`
 }
 type NetRate struct {
 	RXBPS     float64 `json:"rx_bytes_per_second"`
@@ -169,9 +174,11 @@ type Sample struct {
 }
 
 type Statistics struct {
-	Count int     `json:"count"`
-	Mean  float64 `json:"mean"`
-	M2    float64 `json:"m2"`
+	Window []float64 `json:"window,omitempty"`
+	EWMA   float64   `json:"ewma"`
+	Count  int       `json:"count"`
+	Mean   float64   `json:"mean"`
+	M2     float64   `json:"m2"`
 }
 
 func (s *Statistics) Add(v float64) {
@@ -195,11 +202,17 @@ func (s Statistics) Z(v float64) float64 {
 }
 
 type Baselines struct {
-	mu      sync.Mutex
-	Metrics map[string]*Statistics `json:"metrics"`
+	mu       sync.Mutex
+	Metrics  map[string]*Statistics `json:"metrics"`
+	Identity string                 `json:"identity"`
+	Schema   int                    `json:"schema"`
+	History  int                    `json:"-"`
+	Learn    bool                   `json:"-"`
 }
 
-func newBaselines() *Baselines { return &Baselines{Metrics: make(map[string]*Statistics)} }
+func newBaselines() *Baselines {
+	return &Baselines{Metrics: make(map[string]*Statistics), Schema: 3, History: 120}
+}
 func (b *Baselines) Check(metric string, v float64, min int, threshold float64) (float64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -209,8 +222,39 @@ func (b *Baselines) Check(metric string, v float64, min int, threshold float64) 
 		b.Metrics[metric] = st
 	}
 	z := st.Z(v)
-	anomaly := st.Count >= min && st.Std() > 0 && math.Abs(z) >= threshold
-	st.Add(v)
+	floor := math.Max(1e-9, math.Abs(st.Mean)*0.01)
+	if st.Std() < floor {
+		z = (v - st.Mean) / floor
+	}
+	if len(st.Window) >= min {
+		med := median(st.Window)
+		deviations := make([]float64, len(st.Window))
+		for i, x := range st.Window {
+			deviations[i] = math.Abs(x - med)
+		}
+		robust := (v - med) / math.Max(1.4826*median(deviations), math.Max(floor, st.Std()*0.1))
+		if math.Abs(robust) > math.Abs(z) {
+			z = robust
+		}
+	}
+	anomaly := st.Count >= min && math.Abs(z) >= threshold
+	if !anomaly || b.Learn {
+		if st.Count == 0 {
+			st.EWMA = v
+		} else {
+			st.EWMA = 0.15*v + 0.85*st.EWMA
+		}
+		st.Window = append(st.Window, v)
+		if len(st.Window) > b.History {
+			st.Window = append([]float64(nil), st.Window[len(st.Window)-b.History:]...)
+		}
+		st.Count = 0
+		st.Mean = 0
+		st.M2 = 0
+		for _, x := range st.Window {
+			st.Add(x)
+		}
+	}
 	return z, anomaly
 }
 func (b *Baselines) Save(path string) error {
@@ -226,11 +270,22 @@ func (b *Baselines) Save(path string) error {
 	if err = os.MkdirAll(filepath.Dir(path), 0750); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err = os.WriteFile(tmp, data, 0600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".delta-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 func loadBaselines(path string) (*Baselines, error) {
 	b := newBaselines()
@@ -244,8 +299,17 @@ func loadBaselines(path string) (*Baselines, error) {
 	if err != nil {
 		return nil, err
 	}
+	b.Schema = 0
 	if err = json.Unmarshal(data, b); err != nil {
 		return nil, err
+	}
+	if b.Schema != 3 {
+		return nil, errors.New("incompatible baseline schema; use a new state file")
+	}
+	for k, v := range b.Metrics {
+		if v == nil || v.Count != len(v.Window) || v.M2 < 0 {
+			return nil, fmt.Errorf("invalid baseline %s", k)
+		}
 	}
 	if b.Metrics == nil {
 		b.Metrics = make(map[string]*Statistics)
@@ -409,7 +473,11 @@ func readCgroup(relative string) (Cgroup, error) {
 		return cg, e
 	}
 	cg.Available = true
-	cpu, _ := fieldsMap(filepath.Join(root, "cpu.stat"))
+	cpu, err := fieldsMap(filepath.Join(root, "cpu.stat"))
+	if err != nil {
+		cg.Available = false
+		return cg, err
+	}
 	cg.CPUUsage = cpu["usage_usec"]
 	cg.CPUThrottled = cpu["throttled_usec"]
 	if s, e := read(filepath.Join(root, "memory.current")); e == nil {
@@ -449,7 +517,7 @@ func readCgroup(relative string) (Cgroup, error) {
 }
 func collect(cfg Config) Snapshot {
 	host, _ := os.Hostname()
-	s := Snapshot{Time: time.Now().UTC(), Host: host, Disks: make(map[string]Disk), Networks: make(map[string]Net), Pressure: make(map[string]PSI)}
+	s := Snapshot{Time: time.Now(), Host: host, Disks: make(map[string]Disk), Networks: make(map[string]Net), Pressure: make(map[string]PSI)}
 	add := func(name string, e error) {
 		if e != nil {
 			s.Errors = append(s.Errors, name+": "+e.Error())
@@ -457,6 +525,8 @@ func collect(cfg Config) Snapshot {
 	}
 	if b, e := read("/proc/sys/kernel/random/boot_id"); e == nil {
 		s.BootID = strings.TrimSpace(b)
+	} else {
+		add("boot_id", e)
 	}
 	var e error
 	s.CPU, e = readCPU()
@@ -504,7 +574,7 @@ func derive(prev, curr Snapshot, cfg Config) Sample {
 	out := Sample{Time: curr.Time, Host: curr.Host, Load: curr.Load, Pressure: curr.Pressure, Cgroup: curr.Cgroup, Disk: make(map[string]DiskRate), Network: make(map[string]NetRate), Alerts: []Alert{}, Errors: curr.Errors}
 	out.MemoryPercent = pct(diff(curr.MemAvailable, curr.MemTotal), curr.MemTotal)
 	out.SwapPercent = pct(diff(curr.SwapFree, curr.SwapTotal), curr.SwapTotal)
-	if prev.Time.IsZero() || prev.BootID != curr.BootID || prev.Host != curr.Host {
+	if prev.Time.IsZero() || prev.BootID == "" || prev.BootID != curr.BootID || prev.Host != curr.Host || len(prev.Errors) > 0 || len(curr.Errors) > 0 {
 		out.Baseline = true
 		return out
 	}
@@ -514,6 +584,11 @@ func derive(prev, curr Snapshot, cfg Config) Sample {
 		return out
 	}
 	out.Elapsed = sec
+	if curr.CPU.Total() < prev.CPU.Total() || curr.CPU.IdleAll() < prev.CPU.IdleAll() || curr.SwapIn < prev.SwapIn || curr.SwapOut < prev.SwapOut {
+		out.Baseline = true
+		out.Errors = append(out.Errors, "CPU or swap counter regression")
+		return out
+	}
 	total := diff(prev.CPU.Total(), curr.CPU.Total())
 	idle := diff(prev.CPU.IdleAll(), curr.CPU.IdleAll())
 	if total > 0 && idle <= total {
@@ -526,11 +601,16 @@ func derive(prev, curr Snapshot, cfg Config) Sample {
 		if !ok {
 			continue
 		}
+		if d.Reads < p.Reads || d.Writes < p.Writes || d.ReadSectors < p.ReadSectors || d.WriteSectors < p.WriteSectors || d.BusyMS < p.BusyMS || d.ReadMS < p.ReadMS || d.WriteMS < p.WriteMS || d.WeightedMS < p.WeightedMS {
+			out.Errors = append(out.Errors, "disk counter reset: "+name)
+			continue
+		}
 		r := DiskRate{ReadIOPS: rate(p.Reads, d.Reads, sec), WriteIOPS: rate(p.Writes, d.Writes, sec), ReadBPS: rate(p.ReadSectors, d.ReadSectors, sec) * 512, WriteBPS: rate(p.WriteSectors, d.WriteSectors, sec) * 512, BusyPercent: math.Min(100, rate(p.BusyMS, d.BusyMS, sec)/10)}
 		ops := diff(p.Reads, d.Reads) + diff(p.Writes, d.Writes)
 		if ops > 0 {
 			r.AwaitMS = float64(diff(p.ReadMS, d.ReadMS)+diff(p.WriteMS, d.WriteMS)) / float64(ops)
 		}
+		r.QueueDepth = rate(p.WeightedMS, d.WeightedMS, sec) / 1000
 		out.Disk[name] = r
 		if isWholeDisk(name) {
 			out.TotalDiskRead += r.ReadBPS
@@ -542,12 +622,22 @@ func derive(prev, curr Snapshot, cfg Config) Sample {
 		if !ok {
 			continue
 		}
+		if n.RX < p.RX || n.TX < p.TX || n.RXPackets < p.RXPackets || n.TXPackets < p.TXPackets || n.RXErrors < p.RXErrors || n.TXErrors < p.TXErrors || n.RXDrops < p.RXDrops || n.TXDrops < p.TXDrops {
+			out.Errors = append(out.Errors, "network counter reset: "+name)
+			continue
+		}
 		r := NetRate{RXBPS: rate(p.RX, n.RX, sec), TXBPS: rate(p.TX, n.TX, sec), RXPackets: rate(p.RXPackets, n.RXPackets, sec), TXPackets: rate(p.TXPackets, n.TXPackets, sec), Errors: rate(p.RXErrors+p.TXErrors, n.RXErrors+n.TXErrors, sec), Drops: rate(p.RXDrops+p.TXDrops, n.RXDrops+n.TXDrops, sec)}
 		out.Network[name] = r
-		out.TotalRX += r.RXBPS
-		out.TotalTX += r.TXBPS
+		if _, err := os.Stat(filepath.Join("/sys/class/net", name, "device")); err == nil {
+			out.TotalRX += r.RXBPS
+			out.TotalTX += r.TXBPS
+		}
 	}
 	if curr.Cgroup.Available && prev.Cgroup.Available {
+		if curr.Cgroup.CPUUsage < prev.Cgroup.CPUUsage || curr.Cgroup.IORead < prev.Cgroup.IORead || curr.Cgroup.IOWrite < prev.Cgroup.IOWrite {
+			out.Errors = append(out.Errors, "cgroup counter reset")
+			return out
+		}
 		out.CgroupCPUPercent = rate(prev.Cgroup.CPUUsage, curr.Cgroup.CPUUsage, sec) / 10000
 		out.CgroupIORead = rate(prev.Cgroup.IORead, curr.Cgroup.IORead, sec)
 		out.CgroupIOWrite = rate(prev.Cgroup.IOWrite, curr.Cgroup.IOWrite, sec)
@@ -555,22 +645,25 @@ func derive(prev, curr Snapshot, cfg Config) Sample {
 	return out
 }
 func isWholeDisk(name string) bool {
-	if strings.HasPrefix(name, "dm-") || strings.HasPrefix(name, "md") {
+	root := filepath.Join("/sys/class/block", name)
+	if _, e := os.Stat(root); e != nil {
 		return false
 	}
-	if strings.HasPrefix(name, "nvme") || strings.HasPrefix(name, "mmcblk") {
-		return !strings.Contains(name, "p")
+	if _, e := os.Stat(filepath.Join(root, "partition")); e == nil {
+		return false
 	}
-	if strings.HasPrefix(name, "sd") || strings.HasPrefix(name, "vd") || strings.HasPrefix(name, "xvd") {
-		return len(name) > 0 && (name[len(name)-1] < '0' || name[len(name)-1] > '9')
-	}
-	return false
+	slaves, e := os.ReadDir(filepath.Join(root, "slaves"))
+	return e == nil && len(slaves) == 0
 }
+
 func analyze(s *Sample, cfg Config, b *Baselines) {
-	if s.Baseline {
+	if s.Baseline || len(s.Errors) > 0 {
 		return
 	}
 	metrics := map[string]float64{"cpu.percent": s.CPUPercent, "memory.percent": s.MemoryPercent, "swap.in": s.SwapInRate, "swap.out": s.SwapOutRate, "disk.read": s.TotalDiskRead, "disk.write": s.TotalDiskWrite, "network.rx": s.TotalRX, "network.tx": s.TotalTX, "cgroup.cpu": s.CgroupCPUPercent}
+	if !s.Cgroup.Available {
+		delete(metrics, "cgroup.cpu")
+	}
 	for kind, p := range s.Pressure {
 		if p.Available {
 			metrics["psi."+kind+".some10"] = p.Some10
@@ -600,6 +693,7 @@ func analyze(s *Sample, cfg Config, b *Baselines) {
 	threshold("cpu.percent", s.CPUPercent, cfg.ThresholdCPU)
 	threshold("memory.percent", s.MemoryPercent, cfg.ThresholdMemory)
 	threshold("disk.write.bytes_per_second", s.TotalDiskWrite, cfg.ThresholdIO)
+	threshold("disk.read.bytes_per_second", s.TotalDiskRead, cfg.ThresholdIO)
 	for k, p := range s.Pressure {
 		if p.Available {
 			threshold("psi."+k+".some10", p.Some10, cfg.ThresholdPSI)
@@ -618,7 +712,10 @@ func human(v float64) string {
 func printText(s Sample, cfg Config) {
 	fmt.Printf("\nDELTA-SIGNAL v%s  %s  %s\n", version, s.Host, s.Time.Format(time.RFC3339))
 	if s.Baseline {
-		fmt.Println("BASELINE  waiting for next snapshot")
+		fmt.Println("BASELINE  waiting for valid next snapshot")
+		for _, e := range s.Errors {
+			fmt.Println("WARNING", e)
+		}
 		return
 	}
 	fmt.Printf("CPU %6.2f%%  LOAD %.2f %.2f %.2f  MEM %.2f%%  SWAP %.2f%%  ELAPSED %.2fs\n", s.CPUPercent, s.Load[0], s.Load[1], s.Load[2], s.MemoryPercent, s.SwapPercent, s.Elapsed)
@@ -767,6 +864,10 @@ func parse() (Config, error) {
 	flag.Float64Var(&c.ThresholdIO, "io-alert", 0, "disk write bytes per second alert threshold, zero disables")
 	flag.Float64Var(&c.ThresholdPSI, "psi-alert", 20, "PSI some avg10 threshold percent")
 	showVersion := flag.Bool("version", false, "print version")
+	flag.IntVar(&c.History, "history", 120, "rolling baseline window")
+	flag.BoolVar(&c.Dashboard, "dashboard", false, "ANSI live dashboard")
+	flag.BoolVar(&c.LearnAnomalies, "learn-anomalies", false, "include anomalous samples in baseline")
+	flag.StringVar(&c.Replay, "replay", "", "replay NDJSON telemetry")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
@@ -774,11 +875,22 @@ func parse() (Config, error) {
 	}
 	c.Interval = *interval
 	c.Warmup = *warmup
-	if c.Interval <= 0 || c.Warmup <= 0 || c.Count < 0 || c.MinSamples < 2 || c.ZScore <= 0 {
+	if c.Interval <= 0 || c.Warmup <= 0 || c.Count < 0 || c.MinSamples < 2 || c.ZScore <= 0 || math.IsNaN(c.ZScore) || math.IsInf(c.ZScore, 0) || c.History < c.MinSamples || c.History > 100000 {
 		return c, errors.New("invalid sampling or anomaly configuration")
 	}
 	if c.Format != "text" && c.Format != "json" && c.Format != "ndjson" {
 		return c, errors.New("format must be text, json or ndjson")
+	}
+	for _, v := range []float64{c.ThresholdCPU, c.ThresholdMemory, c.ThresholdIO, c.ThresholdPSI} {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return c, errors.New("invalid threshold")
+		}
+	}
+	if c.Format == "json" && c.Count != 1 && c.Replay == "" {
+		return c, errors.New("json requires -count 1; use ndjson for streams")
+	}
+	if c.Dashboard && c.Format != "text" {
+		return c, errors.New("dashboard requires text format")
 	}
 	return c, nil
 }
@@ -797,11 +909,23 @@ func emit(s Sample, cfg Config) error {
 		}
 		fmt.Println(string(b))
 	default:
-		printText(s, cfg)
+		if cfg.Dashboard {
+			dashboard(s)
+		} else {
+			printText(s, cfg)
+		}
 	}
 	return nil
 }
 func run(cfg Config) error {
+
+	if cfg.Dashboard {
+		fmt.Print("\x1b[?1049h\x1b[?25l")
+		defer fmt.Print("\x1b[0m\x1b[?25h\x1b[?1049l")
+	}
+	if cfg.Replay != "" {
+		return replay(cfg)
+	}
 	b, e := loadBaselines(cfg.State)
 	if e != nil {
 		return fmt.Errorf("load baseline: %w", e)
@@ -814,6 +938,14 @@ func run(cfg Config) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	prev := collect(cfg)
+	kernel, _ := read("/proc/sys/kernel/osrelease")
+	identity := prev.Host + "|" + strings.TrimSpace(kernel) + "|" + cfg.Cgroup
+	if b.Identity != "" && b.Identity != identity {
+		return errors.New("baseline identity mismatch")
+	}
+	b.Identity = identity
+	b.History = cfg.History
+	b.Learn = cfg.LearnAnomalies
 	if cfg.Count == 1 {
 		timer := time.NewTimer(cfg.Warmup)
 		defer timer.Stop()
@@ -872,4 +1004,72 @@ func main() {
 		fmt.Fprintln(os.Stderr, "delta-signal:", e)
 		os.Exit(1)
 	}
+}
+
+func median(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	x := append([]float64(nil), values...)
+	sort.Float64s(x)
+	n := len(x)
+	if n%2 == 1 {
+		return x[n/2]
+	}
+	return (x[n/2-1] + x[n/2]) / 2
+}
+func dashboard(s Sample) {
+	fmt.Print("\x1b[H\x1b[2J\x1b[38;2;100;210;230mDELTA-SIGNAL 3.0 | LINUX BEHAVIOURAL INTELLIGENCE\x1b[0m\n")
+	fmt.Printf("%s | %s | %.2fs\n\n", s.Host, s.Time.Format(time.RFC3339), s.Elapsed)
+	if s.Baseline {
+		fmt.Println("Waiting for valid interval")
+		for _, e := range s.Errors {
+			fmt.Println(e)
+		}
+		return
+	}
+	bar := func(name string, v float64) {
+		n := int(math.Max(0, math.Min(40, v*0.4)))
+		fmt.Printf("%-15s \x1b[38;2;%d;%d;120m%s\x1b[38;2;65;75;90m%s\x1b[0m %6.2f%%\n", name, 50+int(math.Min(200, v*2)), 210-int(math.Min(160, v*1.6)), strings.Repeat("█", n), strings.Repeat("░", 40-n), v)
+	}
+	bar("CPU", s.CPUPercent)
+	bar("Memory", s.MemoryPercent)
+	bar("Swap", s.SwapPercent)
+	for _, k := range []string{"cpu", "memory", "io"} {
+		if p, ok := s.Pressure[k]; ok {
+			bar("PSI "+k, p.Some10)
+		}
+	}
+	fmt.Printf("\nDisk RX %s/s TX %s/s | Network RX %s/s TX %s/s\n", human(s.TotalDiskRead), human(s.TotalDiskWrite), human(s.TotalRX), human(s.TotalTX))
+	for _, a := range s.Alerts {
+		fmt.Printf("\x1b[38;2;240;150;90m%s %s z=%.2f\x1b[0m\n", a.Severity, a.Metric, a.ZScore)
+	}
+	for _, e := range s.Errors {
+		fmt.Println("WARNING", e)
+	}
+	fmt.Println("\nCtrl+C to exit")
+}
+func replay(cfg Config) error {
+	f, e := os.Open(cfg.Replay)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 65536), 16<<20)
+	n := 0
+	for sc.Scan() {
+		var s Sample
+		if e = json.Unmarshal(sc.Bytes(), &s); e != nil {
+			return e
+		}
+		if e = emit(s, cfg); e != nil {
+			return e
+		}
+		n++
+		if cfg.Count > 0 && n >= cfg.Count {
+			break
+		}
+	}
+	return sc.Err()
 }
